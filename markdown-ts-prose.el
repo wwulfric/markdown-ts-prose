@@ -30,7 +30,9 @@
   :type '(choice (const :tag "Responsive" nil) natnum))
 (defface markdown-ts-prose-fence '((t :inherit (fixed-pitch shadow)))
   "Language label on the opening fence.")
-(defface markdown-ts-prose-quote-bar '((t :background "gray80"))
+(defface markdown-ts-prose-quote-bar
+  '((((background dark)) :background "gray40")
+    (t :background "gray80"))
   "Background of a quote's left rule.")
 
 (defvar-local markdown-ts-prose--saved nil)
@@ -38,6 +40,7 @@
 (defvar-local markdown-ts-prose--reveal nil)
 (defvar-local markdown-ts-prose--link nil)
 (defvar-local markdown-ts-prose--last-point nil)
+(defvar-local markdown-ts-prose--tty-indents nil)
 (defvar markdown-ts-prose-mode)
 
 ;;; Window ownership
@@ -93,11 +96,13 @@ The state holds the owner, original margins, last request and actual result."
                                     (list buffer saved key (window-margins win)))))
         (when (eq minimum markdown-ts-prose--min-margins)
           (set-window-parameter win 'min-margins nil))
-        (when state
-          (set-window-parameter win 'markdown-ts-prose nil)
+        ;; A split inherits our margins before it gets its own state.
+        (when (or state (eq minimum markdown-ts-prose--min-margins))
+          (when state (set-window-parameter win 'markdown-ts-prose nil))
           ;; A buffer switch normally installs the incoming buffer's own
           ;; margins.  Leave them alone unless ours are still in effect.
-          (when (equal current (nth 3 state))
+          (when (if state (equal current (nth 3 state))
+                  (equal (car current) (cdr current)))
             (let ((base (if (eq (car state) buffer) (cadr state)
                           (markdown-ts-prose--base-margins))))
               (unless (equal current base)
@@ -116,6 +121,8 @@ The state holds the owner, original margins, last request and actual result."
           (when (buffer-live-p old) (cl-pushnew old buffers)))
         (markdown-ts-prose--layout win enabling)
         (when (buffer-local-value 'markdown-ts-prose-mode (window-buffer win))
+          (when (buffer-local-value 'markdown-ts-prose--tty-indents (window-buffer win))
+            (with-selected-window win (markdown-ts-prose--measure-indents)))
           (cl-pushnew (window-buffer win) buffers)))
       (dolist (buffer buffers)
         (with-current-buffer buffer
@@ -170,6 +177,11 @@ The state holds the owner, original margins, last request and actual result."
      (propertize " " 'display '(space :width (0) :height 1.8 :ascent 95))))
   (when (and (< beg (pos-bol)) (<= (pos-bol) end)
              (eq (char-before (1- (pos-bol))) ?\n))
+    ;; The query visits headings in source order.  Give this heading's
+    ;; top spacing precedence, regardless of list or quote prefixes.
+    (dolist (ov (overlays-at (1- (pos-bol))))
+      (when (overlay-get ov 'markdown-ts-prose-heading-bottom)
+        (delete-overlay ov)))
     (let ((previous (treesit-node-at (- (pos-bol) 2) 'markdown t)))
       (markdown-ts-prose--overlay
        (1- (pos-bol)) (pos-bol) 'face
@@ -177,11 +189,24 @@ The state holds the owner, original margins, last request and actual result."
                 (member (treesit-node-type previous) '("atx_heading" "setext_heading")))
            '(:height 0.60) '(:height 1.18)))))
   (goto-char (treesit-node-end node))
-  (when (and (<= beg (point)) (< (point) end) (bolp) (eolp)
-             ;; Between two headings, prefer the next heading's top space.
-             (not (treesit-parent-until (treesit-node-at (1+ (point)) 'markdown)
-                                        "^\\(atx_heading\\|setext_heading\\)$" t)))
-    (markdown-ts-prose--overlay (point) (1+ (point)) 'face '(:height 0.42))))
+  (when (and (<= beg (point)) (< (point) end) (bolp) (eolp))
+    (markdown-ts-prose--overlay (point) (1+ (point))
+                                'markdown-ts-prose-heading-bottom t 'face '(:height 0.42))))
+
+(defun markdown-ts-prose--set-indent (overlay text)
+  (overlay-put overlay 'wrap-prefix
+               (concat (overlay-get overlay 'line-prefix)
+                       (markdown-ts-prose--space (string-pixel-width text (current-buffer))))))
+
+(defun markdown-ts-prose--measure-indents ()
+  "Replace terminal column measurements once a GUI window is available."
+  (save-restriction
+    (widen)
+    (dolist (ov (overlays-in (point-min) (point-max)))
+      (when-let* ((indent (overlay-get ov 'markdown-ts-prose-indent)))
+        (markdown-ts-prose--set-indent ov indent)
+        (overlay-put ov 'markdown-ts-prose-indent nil))))
+  (setq markdown-ts-prose--tty-indents nil))
 
 (defun markdown-ts-prose--prefixes (beg end)
   "Compose hanging indents and quote rules on each affected source line."
@@ -200,15 +225,16 @@ The state holds the owner, original margins, last request and actual result."
                             (markdown-ts-prose--space 12)))
                (bars (apply #'concat (make-list quotes bar)))
                (indent (when marker
-                         (string-pixel-width
-                          (concat (if (zerop quotes) prefix "")
-                                  (if (= (length marker) 1) "• " (concat marker " ")))
-                          (current-buffer)))))
+                         (concat (if (zerop quotes) prefix "")
+                                 (if (= (length marker) 1) "• " (concat marker " "))))))
           (when (and (< start finish) (or marker (> quotes 0)))
-            (markdown-ts-prose--overlay start (min (point-max) (1+ finish))
-                                     'line-prefix bars
-                                     'wrap-prefix (concat bars (when indent
-                                                                 (markdown-ts-prose--space indent)))))))
+            (let ((ov (markdown-ts-prose--overlay start (min (point-max) (1+ finish))
+                                                  'line-prefix bars 'wrap-prefix bars)))
+              (when indent
+                (markdown-ts-prose--set-indent ov indent)
+                (unless (display-graphic-p)
+                  (setq markdown-ts-prose--tty-indents t)
+                  (overlay-put ov 'markdown-ts-prose-indent indent)))))))
       (forward-line))))
 
 (defconst markdown-ts-prose--blocks
@@ -300,8 +326,15 @@ The state holds the owner, original margins, last request and actual result."
          (text (cond (parser (substring-no-properties
                               (markdown-ts-prose-inline-text (treesit-parser-root-node parser))))
                      (content (treesit-node-text content t))
-                     (t (buffer-substring-no-properties (pos-bol) (pos-eol))))))
-    (string-trim-right (car (split-string text "\n")) "[ \t]+#+[ \t]*")))
+                     (heading "")
+                     (t (buffer-substring-no-properties (pos-bol) (pos-eol)))))
+         (line (car (split-string text "\n"))))
+    ;; Closing hashes must occur in the source, not just in a rendered
+    ;; code span, link label or escaped character.
+    (if (and content (equal (treesit-node-type heading) "atx_heading")
+             (string-match-p "\\(?:\\`\\|[ \t]\\)#+[ \t]*\\'" (treesit-node-text content t)))
+        (string-trim-right line "\\(?:\\`\\|[ \t]+\\)#+[ \t]*")
+      line)))
 
 (defun markdown-ts-prose--show (beg end)
   ;; Font lock owns the native markup properties.  Override their invisibility
@@ -318,6 +351,10 @@ The state holds the owner, original margins, last request and actual result."
 
 (defconst markdown-ts-prose--links
   "^\\(inline_link\\|image\\|full_reference_link\\|collapsed_reference_link\\)$")
+
+(defun markdown-ts-prose--track-link (node)
+  (setq markdown-ts-prose--link
+        (set-marker (or markdown-ts-prose--link (make-marker)) (treesit-node-start node))))
 
 (defun markdown-ts-prose-edit-link ()
   "Reveal the destination of the link at point for editing."
@@ -338,7 +375,7 @@ The state holds the owner, original margins, last request and actual result."
             (unless node (user-error "No Markdown link at point"))
             (if cell
                 (markdown-ts-prose-table-edit)
-              (setq markdown-ts-prose--link (copy-marker (treesit-node-start node))))
+              (markdown-ts-prose--track-link node))
             (when-let* ((dest (treesit-search-subtree node "link_destination")))
               (goto-char (treesit-node-start dest)))))
       (when parser (treesit-parser-delete parser))))
@@ -355,6 +392,7 @@ The state holds the owner, original margins, last request and actual result."
                       "^\\(strong_emphasis\\|emphasis\\|code_span\\|strikethrough\\)$")))))
     (when (and markdown-ts-prose--link
                (not (and inline (= markdown-ts-prose--link (treesit-node-start inline)))))
+      (set-marker markdown-ts-prose--link nil)
       (setq inline nil markdown-ts-prose--link nil))
     (cond
      (inline
@@ -371,7 +409,10 @@ The state holds the owner, original margins, last request and actual result."
   (when markdown-ts-prose--dirty
     (if (eq window (selected-window))
         (markdown-ts-prose--update)
-      (markdown-ts-prose--refresh))))
+      (markdown-ts-prose--refresh)))
+  ;; A terminal edit can update a visible GUI buffer without resizing it.
+  (when (and markdown-ts-prose--tty-indents (display-graphic-p (window-frame window)))
+    (with-selected-window window (markdown-ts-prose--measure-indents))))
 
 (defun markdown-ts-prose--filter-search (filter beg end)
   "Let Isearch reach hidden URLs before the update hook reveals them."
@@ -393,7 +434,7 @@ The state holds the owner, original margins, last request and actual result."
   (when-let* ((node (markdown-ts-prose--inline markdown-ts-prose--links))
               (dest (treesit-search-subtree node "link_destination"))
               ((<= (treesit-node-start dest) (point) (treesit-node-end dest))))
-    (setq markdown-ts-prose--link (copy-marker (treesit-node-start node))))
+    (markdown-ts-prose--track-link node))
   (setq markdown-ts-prose--last-point (point))
   (markdown-ts-prose--focus))
 
@@ -430,21 +471,61 @@ The state holds the owner, original margins, last request and actual result."
 
 (defun markdown-ts-prose--reset ()
   (markdown-ts-prose--hide)
+  (setq markdown-ts-prose--tty-indents nil)
   (save-restriction
     (widen)
     (markdown-ts-prose--clear (point-min) (point-max))
     (when markdown-ts-prose-mode
       (markdown-ts-prose--mark (point-min) (point-max))))
   (unless markdown-ts-prose-mode
+    (when markdown-ts-prose--link (set-marker markdown-ts-prose--link nil))
+    (when markdown-ts-prose-table--editing (set-marker markdown-ts-prose-table--editing nil))
     (setq markdown-ts-prose--link nil markdown-ts-prose-table--editing nil
-          markdown-ts-prose-table--change nil))
+          markdown-ts-prose-table--changes nil markdown-ts-prose-table--tail-edit nil))
   (markdown-ts-prose--update))
 
 (defun markdown-ts-prose--leave ()
   (markdown-ts-prose-mode -1))
 
+(defun markdown-ts-prose--indirect-change (beg end &rest _)
+  "Invalidate changed text in the direct buffer, where the parser lives."
+  (when-let* ((base (buffer-base-buffer)))
+    (with-current-buffer base
+      (when markdown-ts-prose-mode (markdown-ts-prose--mark beg end)))))
+
+(defun markdown-ts-prose--fontify-clone (beg end &optional loudly)
+  "Fontify shared text in its base buffer, which owns the Markdown parser."
+  (with-current-buffer (buffer-base-buffer)
+    (save-excursion
+      (save-restriction
+        (widen)
+        (font-lock-fontify-region beg end loudly)))))
+
+(defun markdown-ts-prose--detach-clone ()
+  "Drop cloned display state without touching the original buffer's objects."
+  ;; Overlay copies still point to the original table's views and label.
+  ;; Discard the copies directly before normal mode cleanup follows them.
+  (save-restriction
+    (widen)
+    (dolist (ov (overlays-in (point-min) (point-max)))
+      (when (or (overlay-get ov 'markdown-ts-prose)
+                (overlay-get ov 'markdown-ts-prose-row)
+                (eq (overlay-get ov 'invisible) 'markdown-ts-prose-visible))
+        (delete-overlay ov))))
+  ;; The clone also inherits marker objects and mutable list spines.
+  (setq markdown-ts-prose--reveal nil markdown-ts-prose-table--tables nil
+        markdown-ts-prose--link nil markdown-ts-prose-table--editing nil
+        face-remapping-alist (mapcar #'copy-sequence face-remapping-alist))
+  (when (listp buffer-invisibility-spec)
+    (setq buffer-invisibility-spec (copy-sequence buffer-invisibility-spec)))
+  (setq-local font-lock-fontify-region-function #'markdown-ts-prose--fontify-clone)
+  (markdown-ts-prose-mode -1)
+  (add-hook 'after-change-functions #'markdown-ts-prose--indirect-change nil t))
+
 (defconst markdown-ts-prose--hooks
-  '((post-command-hook markdown-ts-prose--update)
+  '((clone-indirect-buffer-hook markdown-ts-prose--detach-clone)
+    (display-line-numbers-mode-hook markdown-ts-prose-table-refresh)
+    (post-command-hook markdown-ts-prose--update)
     (pre-redisplay-functions markdown-ts-prose--redisplay)
     (isearch-update-post-hook markdown-ts-prose--search)
     (after-change-functions markdown-ts-prose--mark)
@@ -495,7 +576,8 @@ Press RET or TAB on a rendered table to edit its Markdown source."
     (remove-function (local 'isearch-filter-predicate) #'markdown-ts-prose--filter-search)
     (dolist (hook markdown-ts-prose--hooks)
       (remove-hook (car hook) (cadr hook) t))
-    (when-let* ((parser (car (treesit-parser-list nil 'markdown))))
+    (when-let* (((not (buffer-base-buffer)))
+                (parser (car (treesit-parser-list nil 'markdown))))
       (treesit-parser-remove-notifier parser #'markdown-ts-prose--parsed))
     (markdown-ts-prose--reset)
     (face-remap-remove-relative (car markdown-ts-prose--saved))
@@ -504,10 +586,15 @@ Press RET or TAB on a rendered table to edit its Markdown source."
       (dolist (entry (nth 2 markdown-ts-prose--saved))
         (if (cadr entry) (set (make-local-variable (car entry)) (nth 2 entry))
           (kill-local-variable (car entry))))
-      ;; The native setter pushes a new invisibility entry on every enable.
-      (if (eq hidden markdown-ts-hide-markup)
-          (font-lock-flush)
-        (markdown-ts--set-hide-markup markdown-ts-hide-markup)))
+      (cond
+       ;; Shared text properties belong to the base.  Only change how
+       ;; the clone interprets them, without flushing its fontification.
+       ((buffer-base-buffer)
+        (unless markdown-ts-hide-markup
+          (remove-from-invisibility-spec 'markdown-ts--markup)))
+       ;; The native setter pushes a new invisibility entry on every enable.
+       ((eq hidden markdown-ts-hide-markup) (font-lock-flush))
+       (t (markdown-ts--set-hide-markup markdown-ts-hide-markup))))
     (setq markdown-ts-prose--saved nil markdown-ts-prose--dirty nil)
     (if (seq-some (lambda (buf) (buffer-local-value 'markdown-ts-prose-mode buf))
                   (buffer-list))

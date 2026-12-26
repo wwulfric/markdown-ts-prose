@@ -23,8 +23,8 @@
 
 (defvar-local markdown-ts-prose-table--tables nil)
 (defvar-local markdown-ts-prose-table--editing nil)
-(defvar-local markdown-ts-prose-table--change nil)
-(defvar-local markdown-ts-prose-table--new-row nil)
+(defvar-local markdown-ts-prose-table--changes nil)
+(defvar-local markdown-ts-prose-table--tail-edit nil)
 
 (defun markdown-ts-prose-inline-text (node)
   "Render inline NODE for table cells and sticky headings."
@@ -85,14 +85,15 @@ Keep offsets relative to the table so edits before it need no remeasurement."
   (let* ((origin (treesit-node-start node))
          (rows (treesit-node-children node t))
          (delimiter (cadr rows))
-         (columns (treesit-node-children delimiter t))
+         (columns (and delimiter (not (treesit-node-check node 'has-error))
+                       (treesit-node-children delimiter t)))
          (aligns (mapcar
                   (lambda (cell)
                     (let ((s (string-trim (treesit-node-text cell t))))
                       (when (string-suffix-p ":" s)
                         (if (string-prefix-p ":" s) 'center 'right))))
                   columns)))
-    (when (and columns (not (treesit-node-check node 'has-error))
+    (when (and columns
                (member (treesit-node-type (treesit-node-parent node)) '("section" "document"))
                (cl-every (lambda (row) (= (length columns) (treesit-node-child-count row t)))
                          rows))
@@ -101,7 +102,8 @@ Keep offsets relative to the table so edits before it need no remeasurement."
           (cons aligns
                 (mapcar
                  (lambda (row)
-                   (list (- (treesit-node-start row) origin)
+                   ;; The grammar excludes indentation only from the header.
+                   (list (if (eq row (car rows)) 0 (- (treesit-node-start row) origin))
                          (- (treesit-node-end row) origin)
                          (unless (eq row delimiter)
                            (mapcar (lambda (cell)
@@ -121,7 +123,8 @@ Keep offsets relative to the table so edits before it need no remeasurement."
     (dolist (row (cdr data))
       (cl-loop for cell in (nth 2 row) for i from 0 do
                (aset natural i (max (aref natural i) (markdown-ts-prose-table--width cell)))))
-    (when (>= available (* (max 42 (* 3 (window-font-width))) count))
+    (when (>= available (* (max 42 (* 3 (window-font-width))
+                                  (markdown-ts-prose-table--width "中")) count))
       (dolist (size (sort (append natural nil) #'<))
         (when (and (> remaining 1) (< size (/ available remaining)))
           (cl-decf available size)
@@ -136,18 +139,31 @@ Keep offsets relative to the table so edits before it need no remeasurement."
                  do (cl-decf spare extra)
                  collect (+ size extra))))))
 
+(defun markdown-ts-prose-table--fit (text start width)
+  "Find the end of a WIDTH-pixel line in TEXT, advancing at least one character."
+  ;; Bound the search to one line.  Measuring the whole remaining suffix
+  ;; per line makes long URLs and other unbroken cells quadratic.
+  (let* ((limit (length text))
+         (lo start)
+         (hi (min limit (+ start 16))))
+    (while (and (< lo limit)
+                (<= (markdown-ts-prose-table--width (substring text start hi)) width))
+      (setq lo hi hi (min limit (+ lo (- lo start)))))
+    (while (> (- hi lo) 1)
+      (let ((mid (/ (+ lo hi) 2)))
+        (if (<= (markdown-ts-prose-table--width (substring text start mid)) width)
+            (setq lo mid)
+          (setq hi mid))))
+    (max (1+ start) lo)))
+
 (defun markdown-ts-prose-table--wrap (text width)
   "Break TEXT at word or CJK boundaries, splitting long tokens as needed."
-  (let (lines)
-    (while (> (markdown-ts-prose-table--width text) width)
-      (let ((lo 0) (hi (length text)))
-        (while (> (- hi lo) 1)
-          (let ((mid (/ (+ lo hi) 2)))
-            (if (<= (markdown-ts-prose-table--width (substring text 0 mid)) width)
-                (setq lo mid)
-              (setq hi mid))))
-        (let ((cut lo))
-          (while (and (> cut 0)
+  (let ((start 0) (end (length text)) lines)
+    (while (< start end)
+      (let* ((fit (markdown-ts-prose-table--fit text start width))
+             (cut fit))
+        (when (< fit end)
+          (while (and (> cut start)
                       (not (memq (aref text cut) '(?\s ?\t)))
                       (not (memq (aref text (1- cut)) '(?\s ?\t)))
                       (not (and (or (aref (char-category-set (aref text (1- cut))) ?|)
@@ -155,13 +171,15 @@ Keep offsets relative to the table so edits before it need no remeasurement."
                                 (not (aref (char-category-set (aref text cut)) ?>))
                                 (not (aref (char-category-set (aref text (1- cut))) ?<)))))
             (cl-decf cut))
-          ;; Inside a long path, prefer a slash over a one-letter last line.
-          (when (zerop cut)
-            (setq cut (if-let* ((slash (cl-position ?/ text :end lo :from-end t)))
-                          (1+ slash) (max 1 lo))))
-          (push (string-trim-right (substring text 0 cut)) lines)
-          (setq text (string-trim-left (substring text cut))))))
-    (nreverse (cons text lines))))
+          (when (= cut start)
+            (setq cut (if-let* ((slash (cl-position ?/ text :start start :end fit :from-end t)))
+                          (1+ slash) fit))))
+        ;; Whitespace inside an inline code span can be the only break
+        ;; opportunity.  Do not render that prefix as a separate empty line.
+        (let ((line (string-trim-right (substring text start cut))))
+          (unless (string-empty-p line) (push line lines)))
+        (setq start (or (string-match-p "[^ \t]" text cut) end))))
+    (or (nreverse lines) '(""))))
 
 (defun markdown-ts-prose-table--space (x)
   (propertize " " 'display `(space :align-to (,x))))
@@ -267,7 +285,7 @@ Keep offsets relative to the table so edits before it need no remeasurement."
             (when (display-graphic-p (window-frame win))
               (with-selected-window win
                 ;; Allow room for the cursor stop, bar cursor and rounding.
-                (let* ((width (- (window-body-width win t) 4))
+                (let* ((width (- (window-body-width win t) (line-number-display-width t) 4))
                        (key (list width (window-font-width win) (window-font-height win)
                                   (bound-and-true-p text-scale-mode-amount)))
                        (view (assq win views)))
@@ -316,41 +334,63 @@ Keep offsets relative to the table so edits before it need no remeasurement."
         (goto-char (1- (pos-bol)))
       (forward-line 1))))
 
+(defun markdown-ts-prose-table--track (table)
+  (setq markdown-ts-prose-table--editing
+        (set-marker (or markdown-ts-prose-table--editing (make-marker)) (overlay-start table))))
+
 (defun markdown-ts-prose-table-edit ()
   "Open the entire table at point, handing subsequent keys to Markdown."
   (interactive)
   (when-let* ((table (markdown-ts-prose-table--at (point))))
-    (setq markdown-ts-prose-table--editing (copy-marker (overlay-start table)))
+    (markdown-ts-prose-table--track table)
     (markdown-ts-prose-table--clear table)))
 
-(defun markdown-ts-prose-table-after-change (beg end _old)
-  ;; Parser notifications can include an entire section.  Only a real edit
-  ;; inside the current table should open it, including on creation or undo.
-  (setq markdown-ts-prose-table--change (cons beg end)))
+(defun markdown-ts-prose-table-after-change (beg end old)
+  ;; Newest first.  Two live markers per edit would make bulk edits quadratic.
+  (push (list beg end old) markdown-ts-prose-table--changes))
+
+(defun markdown-ts-prose-table--touched-p (changes start limit)
+  "Check for edits in [START, LIMIT), or a final row edit when LIMIT is nil.
+Walk edits backwards, translating the target into each earlier coordinate
+system.  Edits following the target cannot shift it."
+  (cl-loop for (beg end old) in changes
+           for shift = (- old (- end beg))
+           thereis
+           (cond
+            ((< end start)
+             (cl-incf start shift)
+             (when limit (cl-incf limit shift))
+             nil)
+            (limit (< beg limit))
+            ((= end start)
+             (or (and (< beg end) (eolp))
+                 (and (= beg end) (> old 0)))))))
 
 (defun markdown-ts-prose-table-reconcile ()
   "Keep a rebuilt table editable while typing or repairing its syntax."
-  (when-let* ((change markdown-ts-prose-table--change))
-    (setq markdown-ts-prose-table--change nil
-          markdown-ts-prose-table--new-row (and (< (car change) (cdr change))
-                                             (= (point) (cdr change)) (bolp) (eolp)))
-    (when-let* ((table (or (markdown-ts-prose-table--at (point))
-                           (and (= (point) (cdr change)) (bolp) (> (point) (point-min))
-                                (markdown-ts-prose-table--at (1- (point))))))
-                ((<= (overlay-start table) (cdr change)))
-                ((< (car change) (overlay-end table))))
-      (setq markdown-ts-prose-table--editing (copy-marker (overlay-start table))))))
+  (when-let* ((changes markdown-ts-prose-table--changes))
+    (setq markdown-ts-prose-table--changes nil markdown-ts-prose-table--tail-edit nil)
+    (if-let* ((table (markdown-ts-prose-table--at (point))))
+        (when (markdown-ts-prose-table--touched-p changes (overlay-start table) (overlay-end table))
+          (markdown-ts-prose-table--track table))
+      (when-let* (((and (bolp) (> (point) (point-min))))
+                  (previous (markdown-ts-prose-table--at (1- (point))))
+                  ((= (point) (overlay-end previous)))
+                  ((markdown-ts-prose-table--touched-p changes (point) nil)))
+        (setq markdown-ts-prose-table--tail-edit t)
+        (markdown-ts-prose-table--track previous)))))
 
 (defun markdown-ts-prose-table-leave ()
   (when markdown-ts-prose-table--editing
     (let ((table (markdown-ts-prose-table--at markdown-ts-prose-table--editing)))
       (unless (and table
                    (or (eq table (markdown-ts-prose-table--at (point)))
-                       ;; RET after the delimiter starts an as-yet empty row.
-                       (and markdown-ts-prose-table--new-row (= (point) (overlay-end table)))))
+                       ;; Inserting or deleting a final row can leave point just past the table.
+                       (and markdown-ts-prose-table--tail-edit (= (point) (overlay-end table)))))
+        (set-marker markdown-ts-prose-table--editing nil)
         (setq markdown-ts-prose-table--editing nil)
         (markdown-ts-prose-table-refresh))))
-  (setq markdown-ts-prose-table--new-row nil))
+  (setq markdown-ts-prose-table--tail-edit nil))
 
 (provide 'markdown-ts-prose-table)
 ;;; markdown-ts-prose-table.el ends here

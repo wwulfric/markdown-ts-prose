@@ -28,6 +28,8 @@
 (defcustom markdown-ts-prose-width nil
   "Fixed text width in pixels, or nil for responsive document widths."
   :type '(choice (const :tag "Responsive" nil) natnum))
+(defface markdown-ts-prose-default '((t :inherit variable-pitch))
+  "Body text while Markdown prose mode is enabled.")
 (defface markdown-ts-prose-fence '((t :inherit (fixed-pitch shadow)))
   "Language label on the opening fence.")
 (defface markdown-ts-prose-quote-bar
@@ -187,11 +189,25 @@ The state holds the owner, original margins, last request and actual result."
        (1- (pos-bol)) (pos-bol) 'face
        (if (and (= (treesit-node-end previous) (1- (pos-bol)))
                 (member (treesit-node-type previous) '("atx_heading" "setext_heading")))
-           '(:height 0.60) '(:height 1.18)))))
+           '(:height 0.60) '(:height 0.85)))))
   (goto-char (treesit-node-end node))
   (when (and (<= beg (point)) (< (point) end) (bolp) (eolp))
     (markdown-ts-prose--overlay (point) (1+ (point))
-                                'markdown-ts-prose-heading-bottom t 'face '(:height 0.42))))
+                                'markdown-ts-prose-heading-bottom t 'face '(:height 0.48))))
+
+(defun markdown-ts-prose--paragraph-gaps (beg end)
+  "Compact single blank lines between top-level blocks in [BEG, END).
+Leave heading spacing, deliberate blank runs and block contents alone."
+  (goto-char beg)
+  (while (re-search-forward "^\n" end t)
+    (let ((pos (1- (point))))
+      (when (and (> pos (1+ (point-min))) (not (eobp))
+                 (not (eq (char-before (1- pos)) ?\n))
+                 (not (eq (char-after) ?\n))
+                 (not (get-char-property pos 'markdown-ts-prose))
+                 (member (treesit-node-type (treesit-node-on pos (point) 'markdown t))
+                         '("section" "document")))
+        (markdown-ts-prose--overlay pos (point) 'face '(:height 0.60))))))
 
 (defun markdown-ts-prose--set-indent (overlay text)
   (overlay-put overlay 'wrap-prefix
@@ -289,6 +305,7 @@ The state holds the owner, original margins, last request and actual result."
                  (unless (treesit-parent-until node "^\\(block_quote\\|list\\)$")
                    (markdown-ts-prose--prefixes (treesit-node-start node)
                                              (treesit-node-end node)))))))
+          (markdown-ts-prose--paragraph-gaps beg end)
           (goto-char pos)
           (markdown-ts-prose-table-reconcile)
           (markdown-ts-prose-table-refresh))))))
@@ -550,13 +567,13 @@ Press RET or TAB on a rendered table to edit its Markdown source."
       (setq markdown-ts-prose-mode nil)
       (user-error "Requires a direct markdown-ts-mode buffer"))
     (setq markdown-ts-prose--saved
-          (list (face-remap-add-relative 'default 'variable-pitch)
+          (list (face-remap-add-relative 'default 'markdown-ts-prose-default)
                 visual-line-mode
                 (mapcar (lambda (var) (list var (local-variable-p var) (symbol-value var)))
                         '(line-spacing word-wrap-by-category markdown-ts-hide-markup
                           markdown-ts-unordered-list-marker markdown-ts-table-auto-align))))
     (visual-line-mode 1)
-    (setq-local line-spacing '(0.12 . 0.12)
+    (setq-local line-spacing '(0.16 . 0.16)
                 word-wrap-by-category t
                 markdown-ts-table-auto-align (when (or (eq markdown-ts-table-auto-align t)
                                                        (memq 'transpose markdown-ts-table-auto-align))

@@ -114,11 +114,15 @@ Keep offsets relative to the table so edits before it need no remeasurement."
 (defun markdown-ts-prose-table--width (text)
   (string-pixel-width text (current-buffer)))
 
+(defconst markdown-ts-prose-table--gap 24
+  "Pixels between columns.  The outer edges align with the body text.")
+
 (defun markdown-ts-prose-table--widths (data width)
   "Share WIDTH among the columns of DATA, capping short columns first."
   (let* ((count (length (car data)))
          (natural (make-vector count 0))
-         (available (- width (* 20 count)))
+         (content (- width (* markdown-ts-prose-table--gap (1- count))))
+         (available content)
          (remaining count))
     (dolist (row (cdr data))
       (cl-loop for cell in (nth 2 row) for i from 0 do
@@ -133,7 +137,7 @@ Keep offsets relative to the table so edits before it need no remeasurement."
       ;; remainder so the last column always ends at the document edge.
       (let* ((cap (/ available remaining))
              (widths (mapcar (lambda (size) (min cap size)) natural))
-             (spare (- width (* 20 count) (apply #'+ widths))))
+             (spare (- content (apply #'+ widths))))
         (cl-loop for size in widths for left downfrom count
                  for extra = (/ spare left)
                  do (cl-decf spare extra)
@@ -181,28 +185,39 @@ Keep offsets relative to the table so edits before it need no remeasurement."
         (setq start (or (string-match-p "[^ \t]" text cut) end))))
     (or (nreverse lines) '(""))))
 
-(defun markdown-ts-prose-table--space (x)
-  (propertize " " 'display `(space :align-to (,x))))
+(defun markdown-ts-prose-table--space (x &optional first last)
+  "Align to X, padding only the FIRST and LAST visual lines of a row.
+Use the scaled window font, since relative space heights use the frame
+font.  Reserve more descent because the rule sits above line spacing."
+  (let ((height (when (or first last) (window-font-height))))
+    (propertize " " 'display
+                `(space :align-to (,x)
+                        ,@(cond ((and first last) `(:height (,(round (* height 1.44))) :ascent 62))
+                                (first `(:height (,(round (* height 1.05))) :ascent 85))
+                                (last `(:height (,(round (* height 1.22))) :ascent 55)))))))
 
 (defun markdown-ts-prose-table--row (cells widths aligns header)
   "Lay out CELLS at pixel stops.  Draw one rule after the last visual line."
   (let ((columns (cl-mapcar #'markdown-ts-prose-table--wrap cells widths))
         lines)
     (while (seq-some #'identity columns)
-      (let ((x 10) parts)
+      (let ((x 0) parts)
         (cl-loop for col on columns for width in widths for align in aligns
                  for text = (or (pop (car col)) "")
                  for extra = (max 0 (- width (markdown-ts-prose-table--width text))) do
                  (push (markdown-ts-prose-table--space
                         (+ x (pcase align ('right extra) ('center (/ extra 2)) (_ 0)))) parts)
                  (push text parts)
-                 (cl-incf x (+ width 20)))
-        (push (markdown-ts-prose-table--space (- x 10)) parts)
-        (let ((line (apply #'concat (nreverse parts))))
+                 (cl-incf x (+ width markdown-ts-prose-table--gap)))
+        (let* ((last (not (seq-some #'identity columns)))
+               (tail (markdown-ts-prose-table--space (- x markdown-ts-prose-table--gap)
+                                                     (null lines) last))
+               (line (apply #'concat (nreverse (cons tail parts)))))
           (when header
             (add-face-text-property 0 (length line) 'markdown-ts-prose-table-header t line))
-          (unless (seq-some #'identity columns)
-            (add-face-text-property 0 (length line) 'markdown-ts-prose-table-rule t line))
+          (when last
+            ;; A link's own underline would otherwise interrupt the rule.
+            (add-face-text-property 0 (length line) 'markdown-ts-prose-table-rule nil line))
           ;; The window already remaps default.  Adding it to the string
           ;; scales the drawn glyphs twice while the measured cells scale once.
           (push line lines))))
